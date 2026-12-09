@@ -1,0 +1,7 @@
+.env
+F2LLM-v2-80M/
+__pycache__/
+*.pyc
+notes/*/
+vectors.npy
+chunks.json

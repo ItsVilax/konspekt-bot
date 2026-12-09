@@ -1,5 +1,6 @@
 import json
 import re
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -7,10 +8,12 @@ from sentence_transformers import SentenceTransformer
 
 MODEL_PATH = "F2LLM-v2-80M"
 NOTES_DIR = Path("notes")
-VECTORS_PATH = Path("vectors.npy")
-CHUNKS_PATH = Path("chunks.json")
+INDEX_DIR = Path("index")
 TOKEN_MARGIN = 2
 MAX_CHUNK_TOKENS = 256
+BATCH_SIZE = 32
+MODEL = None
+LOCK = threading.Lock()
 
 
 def count_tokens(text, tokenizer):
@@ -57,62 +60,79 @@ def split_paragraph(paragraph, limit, tokenizer):
     return parts
 
 
-def collect_chunks(model):
-    limit = min(model.max_seq_length - TOKEN_MARGIN, MAX_CHUNK_TOKENS)
+def load_model():
+    global MODEL
+    MODEL = SentenceTransformer(MODEL_PATH)
+    MODEL.encode_query("warmup", normalize_embeddings=True)
+    return MODEL
+
+
+def encode_queries(texts):
+    with LOCK:
+        return MODEL.encode_query(texts, normalize_embeddings=True).astype("float32")
+
+
+def encode_documents(texts):
+    with LOCK:
+        return MODEL.encode_document(
+            texts,
+            normalize_embeddings=True,
+            batch_size=BATCH_SIZE,
+        ).astype("float32")
+
+
+def collect_chunks(user_id):
+    limit = min(MODEL.max_seq_length - TOKEN_MARGIN, MAX_CHUNK_TOKENS)
+    user_dir = NOTES_DIR / str(user_id)
     chunks = []
-    if not NOTES_DIR.exists():
+    if not user_dir.is_dir():
         return chunks
-    for user_dir in sorted(NOTES_DIR.iterdir()):
-        if not user_dir.is_dir() or not user_dir.name.isdigit():
+    for path in sorted(user_dir.iterdir()):
+        if not path.is_file() or path.suffix.lower() not in {".txt", ".md", ".docx"}:
             continue
-        user_id = int(user_dir.name)
-        for path in sorted(user_dir.iterdir()):
-            if not path.is_file() or path.suffix.lower() not in {".txt", ".md", ".docx"}:
-                continue
-            text = read_note(path)
-            paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text)]
-            paragraphs = [p for p in paragraphs if p and not p.startswith("#")]
-            for number, paragraph in enumerate(paragraphs, 1):
-                for part in split_paragraph(paragraph, limit, model.tokenizer):
-                    chunks.append({
-                        "text": part,
-                        "file": path.name,
-                        "user_id": user_id,
-                        "paragraphs": [number],
-                    })
+        text = read_note(path)
+        paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text)]
+        paragraphs = [p for p in paragraphs if p and not p.startswith("#")]
+        for number, paragraph in enumerate(paragraphs, 1):
+            for part in split_paragraph(paragraph, limit, MODEL.tokenizer):
+                chunks.append({
+                    "text": part,
+                    "file": path.name,
+                    "paragraphs": [number],
+                })
     return chunks
 
 
-def build_index(model):
-    chunks = collect_chunks(model)
-    if chunks:
-        vectors = model.encode_document(
-            [chunk["text"] for chunk in chunks],
-            normalize_embeddings=True,
-            batch_size=32,
-        ).astype("float32")
-        vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+def build_index(user_id):
+    chunks = collect_chunks(user_id)
+    parts = [chunks[i:i + BATCH_SIZE] for i in range(0, len(chunks), BATCH_SIZE)]
+    vectors = [encode_documents([chunk["text"] for chunk in part]) for part in parts]
+    if vectors:
+        vectors = np.vstack(vectors).astype("float32")
     else:
-        vectors = np.zeros((0, model.get_sentence_embedding_dimension()), dtype="float32")
-    np.save(VECTORS_PATH, vectors)
-    CHUNKS_PATH.write_text(
-        json.dumps(chunks, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    return vectors, chunks
+        vectors = np.zeros((0, MODEL.get_sentence_embedding_dimension()), dtype="float32")
+    INDEX_DIR.mkdir(exist_ok=True)
+    path = INDEX_DIR / f"{user_id}.npz"
+    tmp = path.with_name(f"{path.name}.tmp")
+    with tmp.open("wb") as file:
+        np.savez(file, vectors=vectors, chunks=np.array(json.dumps(chunks, ensure_ascii=False)))
+    tmp.replace(path)
+    return len(chunks)
 
 
 def main():
     if not NOTES_DIR.exists():
         print("Папка notes не найдена.")
         return
-    model = SentenceTransformer(MODEL_PATH)
-    vectors, chunks = build_index(model)
-    if chunks:
-        files_count = len({(chunk["user_id"], chunk["file"]) for chunk in chunks})
-        print(f"Индекс готов: {len(chunks)} фрагментов из {files_count} файлов.")
-    else:
-        print("Индекс пуст. Пользователи ещё не загрузили конспекты.")
+    load_model()
+    total = 0
+    for user_dir in sorted(NOTES_DIR.iterdir()):
+        if not user_dir.is_dir() or not user_dir.name.isdigit():
+            continue
+        count = build_index(int(user_dir.name))
+        total += count
+        print(f"{user_dir.name}: {count} фрагментов")
+    print(f"Готово: {total} фрагментов")
 
 
 if __name__ == "__main__":

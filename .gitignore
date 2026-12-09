@@ -2,6 +2,8 @@
 F2LLM-v2-80M/
 __pycache__/
 *.pyc
+.venv/
+index/
 notes/*/
 vectors.npy
 chunks.json
